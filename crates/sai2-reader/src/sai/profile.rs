@@ -45,6 +45,7 @@ pub fn identify(hash: &str) -> Result<&'static SaiProfile, String> {
 
 pub static KNOWN_BUILDS: &[&SaiProfile] = &[
     &super::builds::preview_2026_07_02b::PROFILE,
+    &super::builds::preview_2026_07_02b::ALTERNATE_PROFILE,
     &super::builds::renovated_2026_10_19::PROFILE,
 ];
 
@@ -65,6 +66,9 @@ mod tests {
                 .generation,
             SaiGeneration::Renovated
         );
+        let alternate = identify("56d1fc3bdc9dea20f0c75cfde7ccaede").unwrap();
+        assert_eq!(alternate.generation, SaiGeneration::LegacyPreview);
+        assert!(matches!(alternate.locator, RootLocator::FixedRva(0x32eb20)));
         for profile in KNOWN_BUILDS {
             assert!(std::ptr::eq(
                 identify(profile.executable_hash).unwrap(),

@@ -9,3 +9,8 @@ pub static PROFILE: SaiProfile = SaiProfile {
     layout: &super::super::layouts::legacy_preview::LAYOUT,
     locator: RootLocator::FixedRva(SESSION_OFFSET),
 };
+
+pub static ALTERNATE_PROFILE: SaiProfile = SaiProfile {
+    executable_hash: "56d1fc3bdc9dea20f0c75cfde7ccaede",
+    ..PROFILE
+};
