@@ -104,6 +104,27 @@ this folder across launches. Existing sessions stay in their original folders.
 - Use `--interactive` for the plain menu or build with `--no-default-features`
   to omit the dashboard dependencies.
 
+### Lossless storage
+
+New sessions use adaptive XOR (format v2) with an 8 MiB raw tile cache and
+up to 8 delta links by default. In the dashboard press S and adjust
+`adaptive_xor`, `cache_size_mb` (1 to 256), and `max_delta_depth` (1 to 16)
+under `[recording]`. Use `--full-tiles` for a new v1 session if you need to
+open it with older releases. Existing sessions keep their original format.
+
+In history, O makes a verified v2 copy of a stopped session. Space cancels.
+The source stays intact, so initially both copies consume space. The copy is
+selected and becomes the newest matching session for automatic resume.
+Exported videos are separate and are not copied. CLI equivalents:
+
+```sh
+timelapse4sai2 optimize recordings/original recordings/optimized --adaptive-xor --cache-size-mb 8 --max-delta-depth 8
+timelapse4sai2 optimize recordings/optimized recordings/legacy --full-tiles
+```
+
+The destination must be new. Optimization compares the decoded bytes for
+every referenced tile before publishing the new manifest.
+
 ### Build and CLI usage
 
 Build the CLI:

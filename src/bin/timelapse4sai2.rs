@@ -26,6 +26,8 @@ fn run() -> Result<(), String> {
         );
         println!("timelapse4sai2 [--pid PID] record INDEX [SESSION_DIR] [OPTIONS]");
         println!("timelapse4sai2 info SESSION_DIR");
+        println!("timelapse4sai2 optimize SESSION_DIR NEW_DIR [OPTIONS]");
+        println!("  --adaptive-xor | --full-tiles   --cache-size-mb 8   --max-delta-depth 8");
         println!("timelapse4sai2 verify SESSION_DIR");
         println!("timelapse4sai2 verify SESSION_DIR --dump-final FILE.png");
         println!("{}", export::HELP);
@@ -48,6 +50,26 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let prefs = config::Preferences::load().map_err(|e| e.to_string())?;
+    if args.first().is_some_and(|a| a == "optimize") {
+        if args.len() < 3 {
+            return Err("usage: optimize SESSION_DIR NEW_DIR [OPTIONS]".into());
+        }
+        let config = prefs.recording.with_args(&args[3..])?;
+        static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        timelapse4sai2::process::install_stop_handler(&CANCEL)?;
+        let (old, new) = recorder::storage::optimize(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            &config,
+            &CANCEL,
+            |_, _| {},
+        )?;
+        println!(
+            "Verified copy: {old} -> {new} bytes ({:+.2}%)",
+            new as f64 * 100. / old as f64 - 100.
+        );
+        return Ok(());
+    }
     if args == ["config"] {
         println!("# {}", config::path().map_err(|e| e.to_string())?.display());
         print!(
@@ -67,6 +89,7 @@ fn run() -> Result<(), String> {
         }
         let seconds = summary.tracked_duration_ms / 1000;
         println!("Canvas: {}", summary.canvas_name);
+        println!("Storage version: {}", session.manifest.format_version);
         println!(
             "Tracked: {}h {}m {}s",
             seconds / 3600,

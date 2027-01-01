@@ -32,6 +32,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let line = if let Some(job) = &app.job {
         let label = match job.stop {
             Stop::Record(_) => " ● 录制中 ".red(),
+            Stop::Optimize(..) => " ◇ 优化中 ".yellow(),
             Stop::Export(_) => " ◇ 导出中 ".yellow(),
         };
         Line::from(vec![
@@ -61,7 +62,12 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             .iter()
             .map(|s| {
                 ListItem::new(Line::from(vec![
-                    s.manifest.effective_canvas_name().to_owned().bold(),
+                    format!(
+                        "v{}  {}",
+                        s.manifest.format_version,
+                        s.manifest.effective_canvas_name()
+                    )
+                    .bold(),
                     format!("   {}", s.summary).dark_gray(),
                 ]))
             })
@@ -134,7 +140,12 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                     " {}\n {}",
                     a.short_path,
                     app.latest(a)
-                        .map(|s| format!("续录 {}   {}", s.path.display(), s.summary))
+                        .map(|s| format!(
+                            "续录 v{}  {}   {}",
+                            s.manifest.format_version,
+                            s.path.display(),
+                            s.summary
+                        ))
                         .unwrap_or_else(|| "将建立新会话".into())
                 )
             })
@@ -149,10 +160,11 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     } else if let Some(job) = &app.job {
         match job.stop {
             Stop::Record(_) => "Enter 暂停并保存",
+            Stop::Optimize(..) => "Space 取消优化",
             Stop::Export(_) => "Space 取消导出",
         }
     } else if app.history {
-        "Enter 续录    E 导出"
+        "Enter 续录  E 导出  O 优化副本"
     } else {
         "Enter 录制或续录    N 新建"
     };

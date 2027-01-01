@@ -1,4 +1,4 @@
-# Recording format v1
+# Recording formats v1 and v2
 
 This document describes the on-disk format used by `timelapse4sai2` sessions.
 A session stores deterministic tile deltas, not screen recordings or full frames.
@@ -15,7 +15,7 @@ A session stores deterministic tile deltas, not screen recordings or full frames
 
 `manifest.json` is written atomically through `manifest.tmp` and contains:
 
-- `format_version` (`1`)
+- `format_version` (`1` or `2`)
 - `sai_profile`, `sai_generation`, `source_executable_md5`
 - `initial_width`, `initial_height`
 - `canvas_name`, `canvas_path`
@@ -58,7 +58,7 @@ struct Blob {
 }
 ```
 
-`compressed` is a zstd-compressed, canonical `256 x 256 x 4` BGRX tile:
+In v1, `compressed` is a zstd-compressed, canonical `256 x 256 x 4` BGRX tile:
 262144 decoded bytes. The tile may be partially outside the logical canvas; unused
 pixels are zeroed.
 
@@ -67,6 +67,22 @@ identity allows deduplication within a session's history; the same IDs can also
 be recognized across sessions. XXH3-128 collision resistance is assumed;
 `verify_identity` is the extension point for a future byte-equality collision
 check.
+
+### Version 2 tile encoding
+
+The v2 `compressed` byte vector starts with a tag. Tag 0 precedes a complete
+Zstd tile. Tag 1 precedes a 16-byte little-endian parent blob ID followed
+by Zstd of the bytewise XOR of the parent and current canonical tiles.
+The ID always identifies the reconstructed tile. Readers reject unknown tags,
+missing or forward parents, duplicate IDs and chains longer than 16 links.
+Each decoded tile is checked against its ID. Timeline and checkpoint records
+are identical to v1.
+
+The writer compares both compressed sizes including the parent reference.
+An LRU cache keeps recent coordinates and resets on resize or capture abort.
+A cache miss, chain limit or unprofitable delta produces a complete tile.
+Cache budget and depth settings affect encoding only. Existing sessions
+retain their manifest version on resume.
 
 ## Timeline records
 

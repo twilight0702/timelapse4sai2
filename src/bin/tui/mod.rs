@@ -23,6 +23,7 @@ mod ui;
 enum Stop {
     Record(Arc<AtomicBool>),
     Export(export::Cancellation),
+    Optimize(Arc<AtomicBool>, PathBuf),
 }
 struct Job {
     stop: Stop,
@@ -32,7 +33,7 @@ struct Job {
 impl Job {
     fn cancel(&self) {
         match &self.stop {
-            Stop::Record(flag) => flag.store(true, Ordering::Relaxed),
+            Stop::Record(flag) | Stop::Optimize(flag, _) => flag.store(true, Ordering::Relaxed),
             Stop::Export(token) => token.cancel(),
         }
     }
@@ -266,6 +267,43 @@ impl App {
         });
         Ok(())
     }
+    fn optimize(&mut self) -> Result<(), String> {
+        let src = self
+            .sessions
+            .get(self.index(true))
+            .ok_or("没有可优化的会话")?
+            .path
+            .clone();
+        let dst = self
+            .prefs
+            .directory
+            .join(format!("optimized-{}", recorder::timestamp()));
+        let mut config = self.prefs.recording.clone();
+        config.adaptive_xor = true;
+        let output = dst.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = flag.clone();
+        let status = Arc::new(Mutex::new("正在检查源会话".into()));
+        let state = status.clone();
+        let worker = thread::spawn(move || {
+            let (before, after) =
+                recorder::storage::optimize(&src, &dst, &config, &cancel, |n, total| {
+                    *state.lock().unwrap() = format!("压缩并校验  {}%", 100 * n / total.max(1));
+                })?;
+            Ok(format!(
+                "已验证副本 {:.2} → {:.2} MiB，原件保留。新副本将优先续录  {}",
+                before as f64 / 1048576.,
+                after as f64 / 1048576.,
+                dst.display()
+            ))
+        });
+        self.job = Some(Job {
+            stop: Stop::Optimize(flag, output),
+            status,
+            worker: Some(worker),
+        });
+        Ok(())
+    }
     fn action(&mut self, key: Key) -> Result<(), String> {
         if let Some(editor) = &mut self.editor {
             match key {
@@ -319,8 +357,7 @@ impl App {
             Key::Down => self.move_by(1),
             Key::Char('r') => {
                 if self.job.is_none() {
-                    self.prefs =
-                        Preferences::load().map_err(|e| format!("读取配置失败  {e}"))?;
+                    self.prefs = Preferences::load().map_err(|e| format!("读取配置失败  {e}"))?;
                 }
                 self.refresh();
             }
@@ -349,7 +386,8 @@ impl App {
                 let Some(job) = &self.job else { return Ok(()) };
                 if !matches!(
                     (key, &job.stop),
-                    (Key::Enter, Stop::Record(_)) | (Key::Char(' '), Stop::Export(_))
+                    (Key::Enter, Stop::Record(_))
+                        | (Key::Char(' '), Stop::Export(_) | Stop::Optimize(..))
                 ) {
                     return Ok(());
                 }
@@ -357,6 +395,7 @@ impl App {
                 self.message = "正在结束任务…".into();
             }
             Key::Char('n') if !self.history && self.job.is_none() => self.record(true)?,
+            Key::Char('o') if self.history && self.job.is_none() => self.optimize()?,
             Key::Char('e') if self.job.is_none() => {
                 if !self.history {
                     self.history = true;
@@ -391,13 +430,14 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
             .as_ref()
             .is_some_and(|j| j.worker.as_ref().unwrap().is_finished())
         {
-            app.message = app
-                .job
-                .take()
-                .unwrap()
-                .finish()
-                .unwrap_or_else(|e| format!("操作失败  {e}"));
+            let mut job = app.job.take().unwrap();
+            let result = job.finish();
+            let optimized = result.is_ok();
+            app.message = result.unwrap_or_else(|e| format!("操作失败  {e}"));
             app.refresh();
+            if optimized && let Stop::Optimize(_, path) = &job.stop {
+                app.lists[1].select(app.sessions.iter().position(|s| s.path == *path));
+            }
         }
         terminal.draw(|f| ui::draw(f, &mut app))?;
         if retries > 0 && app.canvases.is_empty() && app.job.is_none() {

@@ -56,6 +56,24 @@ const FIELDS: &[Field] = &[
         "等级越高，通常更耗 CPU",
     ),
     Field(
+        "recording.adaptive_xor",
+        "自适应 XOR",
+        Toggle,
+        "新会话和优化副本使用 v2，旧版程序无法读取 v2",
+    ),
+    Field(
+        "recording.cache_size_mb",
+        "图块缓存 MiB",
+        Number(1., 256., 1.),
+        "原始图块预算 1–256 MiB，按需分配",
+    ),
+    Field(
+        "recording.max_delta_depth",
+        "最大差分层数",
+        Number(1., 16., 1.),
+        "1–16，层数越小，随机读取越快",
+    ),
+    Field(
         "recording.checkpoint_every_events",
         "检查点事件间隔",
         Number(0., 100000., 50.),

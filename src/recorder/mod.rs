@@ -33,6 +33,9 @@ pub struct Config {
     pub min_capture_gap_ms: u64,
     pub max_active_gap_ms: u64,
     pub zstd_level: i32,
+    pub adaptive_xor: bool,
+    pub cache_size_mb: u16,
+    pub max_delta_depth: u8,
     pub checkpoint_every_events: u64,
     pub checkpoint_changed_ratio: u32,
     pub no_input_watch: bool,
@@ -45,7 +48,10 @@ impl Default for Config {
             idle_delay_ms: 100,
             min_capture_gap_ms: 250,
             max_active_gap_ms: 2500,
-            zstd_level: 1,
+            zstd_level: 3,
+            adaptive_xor: true,
+            cache_size_mb: 8,
+            max_delta_depth: 8,
             checkpoint_every_events: 500,
             checkpoint_changed_ratio: 70,
             no_input_watch: false,
@@ -62,6 +68,11 @@ impl Config {
         let mut i = 0;
         while i < args.len() {
             let flag = &args[i];
+            if matches!(flag.as_str(), "--adaptive-xor" | "--full-tiles") {
+                c.adaptive_xor = flag == "--adaptive-xor";
+                i += 1;
+                continue;
+            }
             if flag == "--input-watch" {
                 c.no_input_watch = false;
                 i += 1;
@@ -91,6 +102,8 @@ impl Config {
                 "--min-capture-gap-ms" => c.min_capture_gap_ms = number!(),
                 "--max-active-gap-ms" => c.max_active_gap_ms = number!(),
                 "--zstd-level" => c.zstd_level = number!(),
+                "--cache-size-mb" => c.cache_size_mb = number!(),
+                "--max-delta-depth" => c.max_delta_depth = number!(),
                 "--checkpoint-every-events" => c.checkpoint_every_events = number!(),
                 "--checkpoint-changed-ratio" => c.checkpoint_changed_ratio = number!(),
                 _ => return Err(format!("unknown record option {flag}")),
@@ -102,6 +115,9 @@ impl Config {
         }
         if c.checkpoint_changed_ratio > 100 {
             return Err("checkpoint ratio must be 0..100".into());
+        }
+        if !(1..=256).contains(&c.cache_size_mb) || !(1..=16).contains(&c.max_delta_depth) {
+            return Err("cache size must be 1..256 MiB and delta depth 1..16".into());
         }
         if !(-7..=22).contains(&c.zstd_level) {
             return Err("zstd level must be -7..22".into());
@@ -361,7 +377,10 @@ fn record_inner<M: ProcessMemory>(
         .find(|c| c.same_live_identity(canvas))
         .ok_or("selected canvas closed or replaced; select the canvas again")?;
     let canvas = &current;
-    let manifest = recording_manifest(reader, canvas);
+    let mut manifest = recording_manifest(reader, canvas);
+    if config.adaptive_xor {
+        manifest.format_version = 2;
+    }
     let mut store = Store::open(dir, manifest, config.clone())?;
     if !store.is_new() {
         let decision = matching::SessionMatch::classify(store.manifest(), canvas, previous, pid);

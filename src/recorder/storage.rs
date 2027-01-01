@@ -2,6 +2,9 @@
 //! Hash identity assumes negligible XXH3-128 collisions; verify_identity is the
 //! extension point for a future byte-equality collision check.
 use super::*;
+mod codec;
+mod optimize;
+pub use optimize::optimize;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -229,10 +232,11 @@ pub struct Store {
     _lock: File,
     blobs: File,
     timeline: File,
-    index: HashMap<BlobId, u64>,
+    index: codec::Index,
     pub state: State,
     pub metrics: Metrics,
     config: Config,
+    encoder: codec::Encoder,
     since_checkpoint: u64,
     pending: Option<(FrameKind, u64, State, Vec<(Coord, BlobId)>)>,
 }
@@ -263,7 +267,7 @@ impl Store {
             crate::process::sync_directory(dir).map_err(err)?;
             manifest
         };
-        if manifest.format_version != 1
+        if !matches!(manifest.format_version, 1 | 2)
             || manifest.tile_size != 256
             || !manifest.channel_order.starts_with("BGRX")
         {
@@ -280,6 +284,7 @@ impl Store {
             state: State::default(),
             metrics: Metrics::default(),
             config,
+            encoder: codec::Encoder::default(),
             since_checkpoint: 0,
             pending: None,
         };
@@ -290,11 +295,10 @@ impl Store {
                 break;
             };
             let blob: Blob = bincode::deserialize(&data).map_err(err)?;
-            let raw = zstd::bulk::decompress(&blob.compressed, TILE_BYTES)
-                .map_err(|e| format!("corrupt blob {:032x}: {e}", blob.id))?;
-            verify_identity(blob.id, &raw)?;
-            s.index.insert(blob.id, offset);
             end = s.blobs.stream_position().map_err(err)?;
+            codec::register(&mut s.index, s.manifest.format_version, &blob, offset)?;
+            codec::decode(&mut s.blobs, &s.index, s.manifest.format_version, blob)?;
+            s.blobs.seek(SeekFrom::Start(end)).map_err(err)?;
         }
         s.blobs.set_len(end).map_err(err)?;
         s.blobs.seek(SeekFrom::End(0)).map_err(err)?;
@@ -412,6 +416,7 @@ impl Store {
     pub fn begin(&mut self, kind: FrameKind, timestamp: u64, width: u32, height: u32) {
         let mut state = self.state.clone();
         if (state.width, state.height) != (width, height) {
+            self.encoder.clear();
             state = State {
                 width,
                 height,
@@ -426,21 +431,19 @@ impl Store {
         if pending.2.tiles.get(&coord) == Some(&id) {
             return Ok(());
         }
-        if self.index.contains_key(&id) {
-            self.metrics.deduplicated_blobs += 1;
-        } else {
-            let compressed = zstd::bulk::compress(raw, self.config.zstd_level).map_err(err)?;
-            self.metrics.compressed_bytes_written += compressed.len() as u64;
-            let offset = self.blobs.stream_position().map_err(err)?;
-            append(&mut self.blobs, &Blob { id, compressed })?;
-            self.index.insert(id, offset);
+        if let Some(bytes) = self.encoder.put(&mut self.blobs, &mut self.index,
+            self.manifest.format_version, &self.config, coord, (id, raw))? {
+            self.metrics.compressed_bytes_written += bytes as u64;
             self.metrics.unique_blobs += 1;
+        } else {
+            self.metrics.deduplicated_blobs += 1;
         }
         pending.2.tiles.insert(coord, id);
         pending.3.push((coord, id));
         Ok(())
     }
     pub fn abort(&mut self) {
+        self.encoder.clear();
         self.pending = None;
     }
     pub fn end(&mut self) -> Result<(), String> {
@@ -532,7 +535,7 @@ pub struct Session {
     pub manifest: Manifest,
     blobs: File,
     timeline: File,
-    index: HashMap<BlobId, u64>,
+    index: codec::Index,
 }
 impl Session {
     pub fn open(dir: &Path) -> Result<Self, String> {
@@ -551,7 +554,7 @@ impl Session {
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(dir.join("manifest.json")).map_err(err)?)
                 .map_err(err)?;
-        if manifest.format_version != 1
+        if !matches!(manifest.format_version, 1 | 2)
             || manifest.tile_size != 256
             || !manifest.channel_order.starts_with("BGRX")
         {
@@ -564,7 +567,7 @@ impl Session {
             let offset = blobs.stream_position().map_err(err)?;
             let Some(data) = next(&mut blobs)? else { break };
             let blob: Blob = bincode::deserialize(&data).map_err(err)?;
-            index.insert(blob.id, offset);
+            codec::register(&mut index, manifest.format_version, &blob, offset)?;
         }
         let (mut stats, warnings) = read_stats(dir);
         stats.clear_captures();
@@ -637,19 +640,7 @@ impl Session {
         Ok(Some(events))
     }
     pub fn load_blob(&mut self, id: BlobId) -> Result<Vec<u8>, String> {
-        let offset = *self
-            .index
-            .get(&id)
-            .ok_or_else(|| format!("missing referenced blob {id:032x}"))?;
-        self.blobs.seek(SeekFrom::Start(offset)).map_err(err)?;
-        let data = next(&mut self.blobs)?.ok_or("incomplete blob record")?;
-        let blob: Blob = bincode::deserialize(&data).map_err(err)?;
-        if blob.id != id {
-            return Err("blob index mismatch".into());
-        }
-        let raw = zstd::bulk::decompress(&blob.compressed, TILE_BYTES).map_err(err)?;
-        verify_identity(id, &raw)?;
-        Ok(raw)
+        codec::load(&mut self.blobs, &self.index, self.manifest.format_version, id)
     }
 }
 
@@ -668,6 +659,60 @@ mod stats_tests {
             recorder_version: "test".into(), identity_limit: "test".into(),
         };
         (dir, manifest)
+    }
+    #[test]
+    fn optimize_preserves_timeline_allows_resume_and_never_overwrites() {
+        let (src, manifest) = fixture();
+        let dst = src.join("optimized");
+        let mut store = Store::open(&src, manifest, Config::default()).unwrap();
+        let mut raw = (0..TILE_BYTES).map(|x| (x % 239) as u8).collect::<Vec<_>>();
+        let mut last = 0;
+        for i in 0..6 {
+            raw[i] = 255;
+            last = xxh3_128(&raw);
+            store.begin(FrameKind::Stable, i as u64, 256, 256);
+            store.tile((0, 0), last, &raw).unwrap();
+            store.end().unwrap();
+        }
+        drop(store);
+        let cfg = Config::default();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            optimize(&src, &dst, &cfg, &cancel, |_, _| cancel
+                .store(true, Ordering::Relaxed))
+            .is_err()
+        );
+        assert!(!dst.exists());
+        cancel.store(false, Ordering::Relaxed);
+        let (before, after) = optimize(&src, &dst, &cfg, &cancel, |_, _| {}).unwrap();
+        assert!(after < before);
+        assert!(optimize(&src, &dst, &cfg, &cancel, |_, _| {}).is_err());
+        assert_eq!(
+            fs::read(src.join("timeline.bin")).unwrap(),
+            fs::read(dst.join("timeline.bin")).unwrap()
+        );
+        let mut session = Session::open(&dst).unwrap();
+        assert_eq!(session.manifest.format_version, 2);
+        assert_eq!(session.load_blob(last).unwrap(), raw);
+        drop(session);
+        for (path, version) in [(&src, 1), (&dst, 2)] {
+            let mut store = Store::open(path, fixture().1, cfg.clone()).unwrap();
+            assert_eq!(store.manifest.format_version, version);
+            store.begin(FrameKind::Stable, 7, 256, 256);
+            store.tile((0, 0), xxh3_128(&raw), &raw).unwrap();
+            store.end().unwrap();
+            raw[8] = raw[8].wrapping_add(1);
+            store.begin(FrameKind::Stable, 8, 256, 256);
+            store.tile((0, 0), xxh3_128(&raw), &raw).unwrap();
+            store.end().unwrap();
+            drop(store);
+            let report = verify(path).unwrap();
+            assert!(report.summary.captures >= 7);
+            let mut reader = Session::open(path).unwrap();
+            assert_eq!(reader.load_blob(xxh3_128(&raw)).unwrap(), raw);
+            assert_eq!(reader.index[&xxh3_128(&raw)].depth, u8::from(version == 2));
+        }
+        fs::remove_dir_all(src).unwrap();
     }
     #[test]
     fn monotonic_runs_and_atomic_cache() {
