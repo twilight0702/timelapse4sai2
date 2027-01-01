@@ -58,10 +58,6 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    pub fn save(&self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, eframe::APP_KEY, self);
-    }
-
     pub fn i18n(&self) -> Translator {
         Translator::new(self.language)
     }
@@ -150,7 +146,10 @@ impl Settings {
                 (Theme::Light, Key::Light),
                 (Theme::Dark, Key::Dark),
             ] {
-                if ui.selectable_label(self.theme == theme, i18n.tr(key)).clicked() {
+                if ui
+                    .selectable_label(self.theme == theme, i18n.tr(key))
+                    .clicked()
+                {
                     self.theme = theme;
                     ui.close();
                 }
@@ -438,6 +437,26 @@ mod tests {
                 PathBuf::from("/sessions/two")
             ]
         );
+    }
+
+    #[test]
+    fn gui_preferences_round_trip_through_shared_config() {
+        let settings = Settings {
+            font_size: 17.5,
+            theme: Theme::Light,
+            language: Language::Japanese,
+            ..Settings::default()
+        };
+        let prefs = timelapse4sai2::config::Preferences {
+            gui: toml::Table::try_from(&settings).unwrap(),
+            ..Default::default()
+        };
+        let loaded: timelapse4sai2::config::Preferences =
+            toml::from_str(&toml::to_string(&prefs).unwrap()).unwrap();
+        let restored: Settings = loaded.gui.try_into().unwrap();
+        assert_eq!(restored.language, settings.language);
+        assert_eq!(restored.font_size, settings.font_size);
+        assert_eq!(restored.theme, settings.theme);
     }
 
     #[test]

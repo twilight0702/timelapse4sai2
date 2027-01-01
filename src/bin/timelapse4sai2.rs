@@ -1,17 +1,37 @@
+mod interactive;
+#[cfg(feature = "tui")]
+mod tui;
+
+use std::io::IsTerminal;
 use std::path::Path;
-use timelapse4sai2::{connection, export, image, recorder};
+use timelapse4sai2::{config, connection, export, image, recorder};
 
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "tui")]
+    if args == ["--tui"]
+        || (args.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
+        return tui::run();
+    }
+    if args == ["--interactive"] || (args.is_empty() && std::io::stdin().is_terminal()) {
+        return interactive::run();
+    }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        #[cfg(feature = "tui")]
+        println!("timelapse4sai2 --tui (default in a terminal)");
+        println!("timelapse4sai2 --interactive (plain text menu)");
         println!(
             "timelapse4sai2 [--pid PID] detect|canvases|dump INDEX FILE [--channel-order bgra|rgba]"
         );
-        println!("timelapse4sai2 [--pid PID] record INDEX SESSION_DIR [OPTIONS]");
+        println!("timelapse4sai2 [--pid PID] record INDEX [SESSION_DIR] [OPTIONS]");
         println!("timelapse4sai2 info SESSION_DIR");
         println!("timelapse4sai2 verify SESSION_DIR");
         println!("timelapse4sai2 verify SESSION_DIR --dump-final FILE.png");
         println!("{}", export::HELP);
+        println!(
+            "timelapse4sai2 config   # show shared defaults; --input-watch and --include-provisional reverse boolean defaults"
+        );
         let d = recorder::Config::default();
         println!(
             "  --idle-delay-ms {}\n  --min-capture-gap-ms {}\n  --max-active-gap-ms {}\n  --zstd-level {}\n  --checkpoint-every-events {}\n  --checkpoint-changed-ratio {}\n  --no-input-watch\n  --allow-canvas-mismatch",
@@ -24,6 +44,15 @@ fn run() -> Result<(), String> {
         );
         println!(
             "Target: SAI2 x64 Preview and Major Renovated builds. Unknown Renovated builds require an open canvas for layout validation. Ctrl-C drains recording storage."
+        );
+        return Ok(());
+    }
+    let prefs = config::Preferences::load().map_err(|e| e.to_string())?;
+    if args == ["config"] {
+        println!("# {}", config::path().map_err(|e| e.to_string())?.display());
+        print!(
+            "{}",
+            toml::to_string_pretty(&prefs).map_err(|e| e.to_string())?
         );
         return Ok(());
     }
@@ -84,7 +113,7 @@ fn run() -> Result<(), String> {
         if args.len() < 3 {
             return Err(export::HELP.into());
         }
-        let options = export::Options::parse(&args[3..])?;
+        let options = prefs.export.with_args(&args[3..])?;
         let report = export::run(Path::new(&args[1]), Path::new(&args[2]), options)?;
         for warning in &report.warnings {
             eprintln!("Warning: {warning}");
@@ -121,11 +150,18 @@ fn run() -> Result<(), String> {
         };
         args.truncate(i);
     }
+    let auto_dir = args.first().is_some_and(|a| a == "record")
+        && args.len() >= 2
+        && args.get(2).is_none_or(|a| a.starts_with("--"));
+    let mut recording = None;
     match args.first().map(String::as_str) {
         Some("detect" | "canvases") if args.len() == 1 => (),
         Some("dump") if args.len() == 3 => (),
-        Some("record") if args.len() >= 3 => { recorder::Config::parse(&args[3..])?; },
-        _ => return Err("usage: timelapse4sai2 [--pid PID] detect|canvases|dump INDEX FILE|record INDEX SESSION_DIR [OPTIONS] [--channel-order bgra|rgba]".into()),
+        Some("record") if args.len() >= 2 => {
+            let start = if auto_dir { 2 } else { 3 };
+            recording = Some(prefs.recording.with_args(&args[start..])?);
+        }
+        _ => return Err("usage: timelapse4sai2 [--pid PID] detect|canvases|dump INDEX FILE|record INDEX [SESSION_DIR] [OPTIONS] [--channel-order bgra|rgba]".into()),
     }
     let connection = connection::Connection::discover(pid)?;
     let reader = connection.reader();
@@ -167,17 +203,18 @@ fn run() -> Result<(), String> {
         let c = canvases
             .get(index)
             .ok_or("canvas index out of range; run canvases again")?;
-        if args[0] == "record" {
+        if let Some(recording) = recording {
+            let dir = if auto_dir {
+                interactive::new_session(&prefs.directory).map_err(|e| e.to_string())?
+            } else {
+                std::path::PathBuf::from(&args[2])
+            };
             eprintln!(
                 "Recording {} to {}; Ctrl-C stops and drains storage.",
-                c.name, args[2]
+                c.name,
+                dir.display()
             );
-            let metrics = recorder::record(
-                &reader,
-                c,
-                Path::new(&args[2]),
-                recorder::Config::parse(&args[3..])?,
-            )?;
+            let metrics = recorder::record(&reader, c, &dir, recording)?;
             for warning in &metrics.warnings {
                 eprintln!("Warning: {warning}");
             }

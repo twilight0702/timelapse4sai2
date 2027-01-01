@@ -26,7 +26,8 @@ pub enum FrameKind {
     Stable,
     Provisional,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub idle_delay_ms: u64,
     pub min_capture_gap_ms: u64,
@@ -35,6 +36,7 @@ pub struct Config {
     pub checkpoint_every_events: u64,
     pub checkpoint_changed_ratio: u32,
     pub no_input_watch: bool,
+    #[serde(skip)]
     pub allow_canvas_mismatch: bool,
 }
 impl Default for Config {
@@ -53,10 +55,18 @@ impl Default for Config {
 }
 impl Config {
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut c = Self::default();
+        Self::default().with_args(args)
+    }
+    pub fn with_args(self, args: &[String]) -> Result<Self, String> {
+        let mut c = self;
         let mut i = 0;
         while i < args.len() {
             let flag = &args[i];
+            if flag == "--input-watch" {
+                c.no_input_watch = false;
+                i += 1;
+                continue;
+            }
             if flag == "--no-input-watch" || flag == "--allow-canvas-mismatch" {
                 if flag == "--no-input-watch" {
                     c.no_input_watch = true;

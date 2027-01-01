@@ -36,7 +36,8 @@ pub const HELP: &str = "timelapse4sai2 export SESSION_DIR OUTPUT.mp4 [OPTIONS]
 Timestamps and idle time are ignored. Durations round to the nearest output frame.
 Output: H.264 MP4 / yuv420p; odd dimensions pad 1px on right/bottom.";
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub fps: u32,
     pub pace: f64,
@@ -47,6 +48,7 @@ pub struct Options {
     pub hold_end: f64,
     pub preview_end: f64,
     pub skip_provisional: bool,
+    #[serde(skip)]
     pub overwrite: bool,
 }
 
@@ -139,11 +141,19 @@ impl Default for Options {
 }
 impl Options {
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut o = Self::default();
+        Self::default().with_args(args)
+    }
+    pub fn with_args(self, args: &[String]) -> Result<Self, String> {
+        let mut o = self;
         let mut i = 0;
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
+                "--include-provisional" => {
+                    o.skip_provisional = false;
+                    i += 1;
+                    continue;
+                }
                 "--skip-provisional" => {
                     o.skip_provisional = true;
                     i += 1;

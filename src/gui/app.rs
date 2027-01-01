@@ -1,7 +1,5 @@
 use super::{
-    i18n::{
-        Key, Translator, format_canvas, format_count, format_dimensions, format_duration,
-    },
+    i18n::{Key, Translator, format_canvas, format_count, format_dimensions, format_duration},
     numeric_input::numeric_input,
     preview::Preview,
     settings::{FontWindow, Settings},
@@ -20,6 +18,7 @@ use std::{
     },
     time::Duration,
 };
+use timelapse4sai2::config::Preferences;
 use timelapse4sai2::{
     connection::{Connection, ConnectionError},
     export::{self, CanvasMode, Encoder, ExportPlan, Options, Quality, Size},
@@ -78,6 +77,8 @@ enum Dialog {
 }
 
 pub struct App {
+    prefs: Preferences,
+    preferences_due: Option<std::time::Instant>,
     settings: Settings,
     font_window: FontWindow,
     tx: Sender<Message>,
@@ -120,8 +121,14 @@ pub struct App {
     previous_live: std::collections::HashMap<PathBuf, LiveCanvasIdentity>,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut settings = Settings::load(cc.storage);
+    pub fn new(cc: &eframe::CreationContext<'_>, prefs: Preferences) -> Result<Self, String> {
+        let mut gui = if prefs.gui.contains_key("layout_version") {
+            toml::Table::new()
+        } else {
+            toml::Table::try_from(Settings::load(cc.storage)).map_err(|e| e.to_string())?
+        };
+        gui.extend(prefs.gui.clone());
+        let mut settings: Settings = gui.try_into().map_err(|e: toml::de::Error| e.to_string())?;
         if settings.layout_version < 2 {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(false));
@@ -150,10 +157,12 @@ impl App {
             export_warnings: Vec::new(),
             recording: RecordingState::Idle,
             stop: Arc::new(AtomicBool::new(false)),
-            config: recorder::Config::default(),
+            config: prefs.recording.clone(),
             exporting: ExportState::Idle,
             export_cancel: export::Cancellation::default(),
-            options: gui_options(),
+            options: prefs.export.clone(),
+            prefs,
+            preferences_due: None,
             plan: None,
             plan_revision: 0,
             preview: Preview::default(),
@@ -171,8 +180,29 @@ impl App {
             export_progress: (0, 0),
             previous_live: std::collections::HashMap::new(),
         };
+        if !app.prefs.gui.contains_key("layout_version") {
+            app.save_preferences();
+        }
         app.refresh_connection();
-        app
+        Ok(app)
+    }
+    fn save_preferences(&mut self) {
+        let mut next = self.prefs.clone();
+        next.recording = self.config.clone();
+        next.export = self.options.clone();
+        match toml::Table::try_from(&self.settings) {
+            Ok(gui) => next.gui = gui,
+            Err(e) => {
+                self.session_error = Some(e.to_string());
+                return;
+            }
+        }
+        if next != self.prefs {
+            match next.save_changes(&self.prefs) {
+                Ok(_) => self.prefs = next,
+                Err(e) => self.session_error = Some(e.to_string()),
+            }
+        }
     }
     fn i18n(&self) -> Translator {
         self.settings.i18n()
@@ -184,7 +214,10 @@ impl App {
         )
     }
     fn export_busy(&self) -> bool {
-        matches!(self.exporting, ExportState::Exporting | ExportState::Cancelling)
+        matches!(
+            self.exporting,
+            ExportState::Exporting | ExportState::Cancelling
+        )
     }
     fn export_priority(&self) -> bool {
         !self.recording_busy()
@@ -343,7 +376,7 @@ impl App {
         self.plan_running = true;
         let revision = self.plan_revision;
         let path = PathBuf::from(&self.session_path);
-        let options = clone_options(&self.options);
+        let options = self.options.clone();
         self.launch(move || {
             Message::Plan(
                 revision,
@@ -357,13 +390,16 @@ impl App {
         }
         self.dialog_open = true;
         let i18n = self.i18n();
+        let root = self.prefs.directory.clone();
         let suggested_output = PathBuf::from(&self.output_path);
         self.launch(move || {
             let result = match dialog {
                 Dialog::OpenSession => rfd::FileDialog::new()
+                    .set_directory(&root)
                     .set_title(i18n.tr(Key::OpenSession))
                     .pick_folder(),
                 Dialog::SessionFolder => rfd::FileDialog::new()
+                    .set_directory(&root)
                     .set_title(i18n.tr(Key::ChooseDirectory))
                     .pick_folder(),
                 Dialog::Output => {
@@ -411,11 +447,12 @@ impl App {
             return;
         };
         if self.session_path.trim().is_empty() {
-            let seconds = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            self.session_path = format!("recordings/session-{seconds}");
+            self.session_path = self
+                .prefs
+                .directory
+                .join(format!("session-{}", recorder::timestamp()))
+                .to_string_lossy()
+                .into_owned();
         }
         if self.output_path.is_empty() {
             self.output_path = PathBuf::from(&self.session_path)
@@ -520,15 +557,19 @@ impl App {
         let cancel = self.export_cancel.clone();
         let tx = self.tx.clone();
         let dir = PathBuf::from(&self.session_path);
-        let mut options = clone_options(&self.options);
+        let mut options = self.options.clone();
         // The native Save As dialog owns overwrite confirmation for GUI exports.
         options.overwrite = true;
         self.launch(move || {
-            Message::Exported(
-                export::run_cancellable(&dir, &output, options, &cancel, move |done, total| {
+            Message::Exported(export::run_cancellable(
+                &dir,
+                &output,
+                options,
+                &cancel,
+                move |done, total| {
                     let _ = tx.send(Message::ExportProgress(done, total));
-                }),
-            )
+                },
+            ))
         });
     }
     fn poll(&mut self, ctx: &egui::Context) {
@@ -544,7 +585,9 @@ impl App {
                                 .and_then(|d| d.canvases.get(self.selected).map(|c| (d.pid, c)))
                                 .map(|(pid, c)| LiveCanvasIdentity::new(pid, c));
                             self.selected = old
-                                .and_then(|identity| d.canvases.iter().position(|c| identity.matches(d.pid, c)))
+                                .and_then(|identity| {
+                                    d.canvases.iter().position(|c| identity.matches(d.pid, c))
+                                })
                                 .unwrap_or(0);
                             self.detected = Some(d);
                             self.connection_error = None;
@@ -843,8 +886,13 @@ impl App {
                         }
                     }
                 });
-            if icon_button(ui, Icon::Refresh, i18n.tr(Key::TooltipRefresh), !self.detecting)
-                .clicked()
+            if icon_button(
+                ui,
+                Icon::Refresh,
+                i18n.tr(Key::TooltipRefresh),
+                !self.detecting,
+            )
+            .clicked()
             {
                 self.refresh_connection();
             }
@@ -866,7 +914,9 @@ impl App {
                     ui,
                     &mut self.session_path,
                     width,
-                    i18n.tr(Key::SessionHint),
+                    &i18n
+                        .tr(Key::SessionHint)
+                        .replace("recordings", &self.prefs.directory.to_string_lossy()),
                 );
                 if response.changed() {
                     self.session_edited = true;
@@ -950,14 +1000,8 @@ impl App {
                 } else {
                     ActionStyle::Primary
                 };
-                if action_button(
-                    ui,
-                    Icon::Play,
-                    i18n.tr(Key::StartRecording),
-                    enabled,
-                    style,
-                )
-                .clicked()
+                if action_button(ui, Icon::Play, i18n.tr(Key::StartRecording), enabled, style)
+                    .clicked()
                 {
                     self.start();
                 }
@@ -1055,7 +1099,7 @@ impl App {
     fn export_ui(&mut self, ui: &mut egui::Ui) {
         let i18n = self.i18n();
         ui.heading(i18n.tr(Key::Export));
-        let before = clone_options(&self.options);
+        let before = self.options.clone();
         let editable = !self.recording_busy() && !self.export_busy() && !self.dialog_open;
         ui.add_enabled_ui(editable, |ui| {
             export_controls(ui, i18n, &mut self.options);
@@ -1187,7 +1231,9 @@ impl App {
                 (Encoder::Nvenc, Key::Nvenc),
                 (Encoder::X264, Key::X264),
             ],
+            "",
         );
+        let size_label = String::from(self.options.size);
         combo(
             ui,
             i18n,
@@ -1204,6 +1250,7 @@ impl App {
                 (Size::P1080, Key::P1080),
                 (Size::P720, Key::P720),
             ],
+            &size_label,
         );
         combo(
             ui,
@@ -1215,6 +1262,7 @@ impl App {
                 (CanvasMode::Max, Key::MaxCanvas),
                 (CanvasMode::Initial, Key::InitialCanvas),
             ],
+            "",
         );
         form_row(ui, i18n, Key::HoldEnd, None, |ui| {
             numeric_input(
@@ -1312,10 +1360,21 @@ impl eframe::App for App {
                 ui.label(i18n.tr(Key::AboutDistribution));
                 ui.hyperlink_to(i18n.tr(Key::Repository), REPOSITORY);
             });
+        if self.config != self.prefs.recording || self.options != self.prefs.export {
+            let due = self
+                .preferences_due
+                .get_or_insert_with(|| std::time::Instant::now() + Duration::from_secs(1));
+            if std::time::Instant::now() >= *due {
+                self.preferences_due = None;
+                self.save_preferences();
+            }
+        } else {
+            self.preferences_due = None;
+        }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.settings.save(storage);
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.save_preferences();
     }
 }
 fn export_controls(
@@ -1338,6 +1397,7 @@ fn export_controls(
                 (Quality::High, Key::High),
                 (Quality::Archival, Key::Archival),
             ],
+            "",
         )
     });
     [pace, quality]
@@ -1377,31 +1437,9 @@ fn pace_combo(ui: &mut egui::Ui, i18n: Translator, pace: &mut f64) -> egui::Resp
 
 /// GUI exports default to stable captures; the CLI keeps its documented
 /// default of including provisional states unless `--skip-provisional` is set.
-fn gui_options() -> Options {
-    let mut options = Options::default();
-    options.skip_provisional = true;
-    options
-}
-fn clone_options(o: &Options) -> Options {
-    Options {
-        fps: o.fps,
-        pace: o.pace,
-        encoder: o.encoder,
-        quality: o.quality,
-        size: o.size,
-        canvas_mode: o.canvas_mode,
-        hold_end: o.hold_end,
-        preview_end: o.preview_end,
-        skip_provisional: o.skip_provisional,
-        overwrite: o.overwrite,
-    }
-}
 /// Validate a recent entry before loading it. Missing paths are dropped from
 /// the list immediately so the menu does not keep offering a dead session.
-fn existing_recent_session(
-    settings: &mut Settings,
-    path: &Path,
-) -> Result<PathBuf, PathBuf> {
+fn existing_recent_session(settings: &mut Settings, path: &Path) -> Result<PathBuf, PathBuf> {
     if path.is_dir() {
         Ok(path.to_path_buf())
     } else {
@@ -1529,6 +1567,7 @@ fn combo<T: Copy + PartialEq>(
     label: Key,
     value: &mut T,
     choices: &[(T, Key)],
+    fallback: &str,
 ) {
     form_row(
         ui,
@@ -1540,7 +1579,7 @@ fn combo<T: Copy + PartialEq>(
             None
         },
         |ui| {
-            choice_combo(ui, i18n, id, value, choices);
+            choice_combo(ui, i18n, id, value, choices, fallback);
         },
     );
 }
@@ -1550,12 +1589,13 @@ fn choice_combo<T: Copy + PartialEq>(
     id: &str,
     value: &mut T,
     choices: &[(T, Key)],
+    fallback: &str,
 ) -> egui::Response {
     let text = choices
         .iter()
         .find(|(choice, _)| choice == value)
         .map(|(_, key)| i18n.tr(*key))
-        .unwrap_or_default();
+        .unwrap_or(fallback);
     let response = combo_button(ui, id, text);
     let height = response.rect.height();
     egui::Popup::menu(&response)
@@ -1656,9 +1696,9 @@ fn combo_button(ui: &mut egui::Ui, id: &str, text: &str) -> egui::Response {
 mod tests {
     use super::*;
     #[test]
-    fn gui_exports_skip_provisional_captures_by_default() {
-        let options = gui_options();
-        assert!(options.skip_provisional);
+    fn gui_uses_shared_export_defaults() {
+        let options = Options::default();
+        assert!(!options.skip_provisional);
         assert_eq!(options.preview_end, 2.0);
         assert_eq!(options.hold_end, 3.0);
     }
@@ -1697,7 +1737,7 @@ mod tests {
                         ..Settings::default()
                     }
                     .apply(&ctx);
-                    let mut options = gui_options();
+                    let mut options = Options::default();
                     let mut bounds = egui::Rect::NOTHING;
                     let mut controls = [egui::Rect::NOTHING; 2];
                     let output = ctx.run(
@@ -1782,12 +1822,7 @@ mod tests {
                             form_row(ui, i18n, Key::Session, None, |ui| {
                                 let width = (ui.available_width() - 36.0).max(0.0);
                                 path_edit(ui, &mut path, width, "");
-                                icon_button(
-                                    ui,
-                                    Icon::Folder,
-                                    i18n.tr(Key::ChooseDirectory),
-                                    true,
-                                );
+                                icon_button(ui, Icon::Folder, i18n.tr(Key::ChooseDirectory), true);
                             });
                             preview.show(ui, i18n, false);
                             let mut advanced = false;

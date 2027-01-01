@@ -56,6 +56,54 @@ chmod +x timelapse4sai2-*-linux-x64-gui.AppImage
 
 Linux release binaries require glibc 2.35 or newer.
 
+### Windows launcher
+
+Build with `cargo build --release --locked` and keep `sai2-launcher.exe`
+next to `timelapse4sai2.exe`. Launch via the former to open SAI2 and the
+dashboard together. On first use it finds a running SAI2 or prompts for
+`sai2.exe`. Use `--settings` to remember a mode (both, SAI2 only, or ask),
+`--path` to change the executable, or `--sai-only` / `--both` for one launch.
+Preferences live in the shared file below.
+The launcher exits after starting the programs. Opening SAI2 directly is
+unaffected. Recording still starts manually.
+
+### Shared preferences
+
+Windows uses `%APPDATA%/timelapse4sai2/config.toml`. Linux uses
+`$XDG_CONFIG_HOME/timelapse4sai2/config.toml` (default `~/.config/timelapse4sai2/config.toml`).
+The first launch imports the old launcher and recording directory JSON files.
+The GUI imports its appearance and recent sessions on first use. Window
+geometry remains in eframe storage. Run `timelapse4sai2 config` to print
+the active path and defaults.
+
+In the idle dashboard, press S for settings. Use Up/Down to select,
+Left/Right to adjust, or type numbers directly. Enter saves, Esc discards.
+R reloads the file while idle. GUI recording and export edits are saved
+automatically. Restart other open clients to pick up changes.
+Use `record 0` to start a fresh session under the configured directory.
+Explicit CLI paths and flags override preferences for that run only.
+Use `--input-watch` or `--include-provisional` to reverse saved switches.
+File overwrite and canvas mismatch permissions are never persisted.
+
+### Terminal dashboard
+
+Run `timelapse4sai2` without arguments in a terminal or use `--tui`.
+The dashboard uses Chinese labels and reads `recordings/` in the working
+directory by default. Press R after opening or closing canvases.
+Press D while idle to choose a recording directory. The dashboard remembers
+this folder across launches. Existing sessions stay in their original folders.
+
+- Select a canvas with the arrow keys. Enter resumes the newest session
+  with a matching path or starts a new one. N always starts a new one.
+- During recording, Enter saves and pauses the active recording even
+  when browsing another canvas. Q saves and exits.
+- Tab opens history. Select a session and press Enter to resume it with
+  the matching canvas open, or E to export it independently. F changes
+  frame rate, G changes quality, Enter starts and Esc returns. MP4 files
+  go inside the session directory. Space cancels an export.
+- Use `--interactive` for the plain menu or build with `--no-default-features`
+  to omit the dashboard dependencies.
+
 ### Build and CLI usage
 
 Build the CLI:

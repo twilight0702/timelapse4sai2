@@ -257,6 +257,8 @@ fn copy_offset(src: &[u8], sw: u32, sh: u32, dst: &mut [u8], dw: u32, dh: u32, o
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CanvasMode {
     Max,
     Initial,
@@ -274,6 +276,8 @@ impl CanvasMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum Size {
     Auto,
     P720,
@@ -282,6 +286,22 @@ pub enum Size {
     P2160,
     /// Percentage of the logical canvas's longest edge, before the encoder cap.
     Percent(u32),
+}
+impl TryFrom<String> for Size {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> { Self::parse(&s) }
+}
+impl From<Size> for String {
+    fn from(size: Size) -> Self {
+        match size {
+            Size::Auto => "auto".into(),
+            Size::Percent(n) => format!("{n}%"),
+            Size::P720 => "720".into(),
+            Size::P1080 => "1080".into(),
+            Size::P1440 => "1440".into(),
+            Size::P2160 => "2160".into(),
+        }
+    }
 }
 impl Size {
     pub fn parse(v: &str) -> Result<Self, String> {
